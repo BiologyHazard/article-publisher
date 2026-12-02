@@ -76,21 +76,45 @@ class LarkDocxConverter(Converter):
         return Document(title=title, blocks=blocks, cover=cover_path)
 
     async def _download_cover(self) -> Path | None:
-        """下载飞书文档封面图片，返回本地路径；无封面时返回 None。"""
+        """获取飞书文档封面图片的本地路径；无封面时返回 None。"""
         document = await self._get_document()
-        if "cover" not in document:
+        cover = document.get("cover")
+        if not cover:
             return None
-        cover_token = document["cover"]["token"]
 
         try:
-            logger.info(f"正在下载封面图: token={cover_token}")
-            media = await self._client.download_media(cover_token)
-            cover_path = self._write_cache_file(cover_token, media)
-            logger.info(f"  → 封面下载完成: {cover_path}")
+            cover_path = await self._fetch_media(cover["token"])
+            logger.info(f"  → 封面就绪: {cover_path}")
             return cover_path
         except Exception as e:
-            logger.warning(f"封面下载失败: {e}")
+            logger.warning(f"封面获取失败: {e}")
             return None
+
+    async def _fetch_media(self, token: str) -> Path:
+        """获取媒体文件的本地路径：命中缓存时直接复用，否则下载后写入缓存。
+
+        媒体 token 与文件内容一一对应，因此 token 可作为缓存键。
+        """
+        cached = self._cached_media_path(token)
+        if cached is not None:
+            logger.info(f"使用缓存媒体: {cached}")
+            return cached
+
+        logger.info(f"正在下载媒体: token={token}")
+        media = await self._client.download_media(token)
+        path = self._write_cache_file(token, media)
+        logger.info(f"  → 下载完成: {path}")
+        return path
+
+    @staticmethod
+    def _cached_media_path(token: str) -> Path | None:
+        """返回 token 对应的已缓存文件路径；无有效缓存时返回 None。"""
+        # 缓存文件名形如 `{token}_{原始文件名}` 或 `{token}.png`
+        for pattern in (f"{token}_*", f"{token}.*"):
+            for path in IMAGES_CACHE_DIR.glob(pattern):
+                if path.is_file() and path.stat().st_size > 0:
+                    return path
+        return None
 
     @staticmethod
     def _write_cache_file(token: str, media: DownloadMediaResult) -> Path:
@@ -324,7 +348,7 @@ class LarkDocxConverter(Converter):
         return CodeBlock(language=lang, content=content)
 
     async def _convert_image(self, block: LarkBlock) -> ImageBlock | None:
-        """处理图片 (block_type=27)：下载到图片缓存目录。"""
+        """处理图片 (block_type=27)：获取图片的本地缓存路径。"""
         image = block.get("image")
         if not image:
             return None
@@ -335,15 +359,12 @@ class LarkDocxConverter(Converter):
         caption = (image.get("caption") or {}).get("content", "")
 
         try:
-            logger.info(f"正在下载图片: token={token}")
-            media = await self._client.download_media(token)
-            cache_path = self._write_cache_file(token, media)
-            logger.info(f"  → 下载完成: {cache_path}")
+            cache_path = await self._fetch_media(token)
             return ImageBlock(
                 source=cache_path, alt_text=cache_path.name, caption=caption
             )
         except Exception as e:
-            logger.error(f"  [错误] 图片下载失败: {e}")
+            logger.error(f"  [错误] 图片获取失败: {e}")
             return None
 
     def _elements_to_inline(
